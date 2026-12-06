@@ -511,6 +511,17 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    drop(xma);
+    // Every voice's buffers, made now rather than as the voices play.
+    let mut spare = lock(&BUFFERS);
+    spare.reserve(counts[4] as usize);
+    while spare.len() < counts[4] as usize {
+        spare.push((
+            VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            Vec::with_capacity(xma::PACKET_BYTES),
+        ));
+    }
     S_OK
 }
 
@@ -647,6 +658,7 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// From [`BUFFERS`]: given back when the voice is disabled.
     pcm: VecDeque<i16>,
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
@@ -716,6 +728,41 @@ impl Xma {
 
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
+
+/// The sample buffers of disabled voices, for the next ones enabled.
+/// Voices are enabled and disabled by the title's audio thread and fed by
+/// the decoder's, both on a deadline: neither allocates or frees for a
+/// voice once there are buffers (the process heap's lock is every
+/// thread's, and a long session makes it slow to get; see `apu`'s
+/// `State`).
+static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Room for a frame and a block on their way out, per channel.
+const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
+
+fn take_buffers() -> (VecDeque<i16>, Vec<i16>, Vec<u8>) {
+    lock(&BUFFERS).pop().unwrap_or_else(|| {
+        (
+            VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            Vec::with_capacity(xma::PACKET_BYTES),
+        )
+    })
+}
+
+fn give_buffers(mut pcm: VecDeque<i16>, mut scratch: Vec<i16>, mut frame_buf: Vec<u8>) {
+    pcm.clear();
+    scratch.clear();
+    frame_buf.clear();
+    let mut spare = lock(&BUFFERS);
+    // (Room for every voice was made with the context array.)
+    if spare.len() < spare.capacity() {
+        spare.push((pcm, scratch, frame_buf));
+    } else {
+        drop(spare);
+        drop((pcm, scratch, frame_buf));
+    }
+}
 
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
@@ -855,11 +902,22 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        // (A voice enabled again without being disabled gives its own.)
+        let (pcm, scratch, frame_buf) = match voice.take() {
+            Some(old) => {
+                let (mut pcm, mut scratch, mut frame_buf) = (old.pcm, old.scratch, old.frame_buf);
+                pcm.clear();
+                scratch.clear();
+                frame_buf.clear();
+                (pcm, scratch, frame_buf)
+            }
+            None => take_buffers(),
+        };
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -906,6 +964,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(voice.pcm, voice.scratch, voice.frame_buf);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1311,6 +1370,8 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                // Fading voices decode to denormal floats otherwise.
+                super::placement::console_float_mode();
                 #[cfg(windows)]
                 if classed {
                     use windows_sys::Win32::System::Threading::{
