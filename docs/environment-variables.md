@@ -94,6 +94,11 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_SOUND_THREADS` | `0`, `1` | `1` | The title's sound threads (its mixer, the thread queueing APU commands, up to three threads that pace them with 1-2 ms sleeps) and the XMA decoder run in Windows' "Pro Audio" multimedia class (MMCSS), so a CPU whose cores are all busy no longer delays the mixer and makes the sound stutter. `0` leaves every thread at its own priority. With `LARP_XMA_PRIORITY` set, the decoder keeps that priority instead. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
