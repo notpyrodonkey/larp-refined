@@ -670,12 +670,17 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
-        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        let onto = matches!(self.library, ffx::Library::Amd) && proxy();
+        // Between the letterbox bars of a cutscene. Read on the picture shown: the colour without the
+        // interface has the scene under the last rows of the bars, which the title's last draw covers.
+        let rect = crate::fgbars::rect(list, f.picture, f.size);
+        if !onto {
+            crate::fgbars::copy_bars(list, f.picture, f.output, rect, f.size);
+        }
         let mut handle = self.handle;
         // Under AMD's swap chain it generates and shows the frame itself:
         // the context goes onto it, with the callback that records the
         // generation, and only the configuration and preparation are ours.
-        let onto = matches!(self.library, ffx::Library::Amd) && proxy();
         let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
