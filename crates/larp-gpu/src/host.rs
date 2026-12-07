@@ -250,7 +250,7 @@ struct SubmitWindow {
     retired_contiguous: u64,
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
-    pending_release: Vec<ReleaseEntry>,
+    pending_release: Vec<(u64, ReleaseEntry)>,
 }
 
 impl SubmitWindow {
@@ -299,9 +299,9 @@ impl SubmitWindow {
         } else {
             let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
                 .into_iter()
-                .partition(|(need, ..)| *need <= settled);
+                .partition(|(need, _)| *need <= settled);
             self.pending_release = keep;
-            ready
+            ready.into_iter().map(|(_, entry)| entry).collect()
         };
         (ready_retired, ready_release)
     }
@@ -478,10 +478,7 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired
-                    .entry(stamp)
-                    .or_default()
-                    .extend(ready_release.into_iter().map(|(_, bytes, obj)| (bytes, obj)));
+                retired.entry(stamp).or_default().extend(ready_release);
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -1612,7 +1609,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
+            win.pending_release.push((last_token, (bytes, Box::new(object))));
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -16855,7 +16852,7 @@ mod execute_own_retirement_tests {
         stamp_ready_retirements(
             80,
             vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
-            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+            vec![(64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
         );
 
         assert!(dropped_retired.load(Ordering::SeqCst));
