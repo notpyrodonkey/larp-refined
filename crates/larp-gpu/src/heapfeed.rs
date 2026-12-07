@@ -1745,6 +1745,94 @@ fn lie_line(frames: f64) {
         c[9],
         c[0] + c[9],
     );
+    let pruned = PRUNED[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let kept = PRUNED[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    if pruned > 0.0 {
+        tracing::info!(
+            "the fed graphics heap's copies pruned (LARP_HEAPFEED_PRUNE), per frame: {pruned:.1} dropped as a later copy covers them whole, {kept:.1} sent"
+        );
+    }
+}
+
+/// `LARP_HEAPFEED_PRUNE=1`: drop queued copies that a later copy of the
+/// same send covers whole (last writer wins), which changes no byte of the
+/// fed heap.
+fn prune_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = direct_switch(std::env::var("LARP_HEAPFEED_PRUNE").ok().as_deref());
+        tracing::info!(on, "perf: prune covered fed-heap copies (LARP_HEAPFEED_PRUNE)");
+        on
+    })
+}
+
+/// Which of `copies` (destination offset and length, in queue order) are
+/// covered whole by a later copy: processing from the last, the spans later
+/// copies write are kept merged, and a copy inside one of them is dropped.
+fn covered_by_later(copies: &[(u64, u64)]) -> Vec<bool> {
+    use std::collections::BTreeMap;
+    let mut covered = vec![false; copies.len()];
+    // Start -> end of the merged spans the copies after `i` write.
+    let mut spans: BTreeMap<u64, u64> = BTreeMap::new();
+    for i in (0..copies.len()).rev() {
+        let (at, len) = copies[i];
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        if let Some((_, &e)) = spans.range(..=at).next_back()
+            && e >= end
+        {
+            covered[i] = true;
+            continue;
+        }
+        let (mut s, mut e) = (at, end);
+        if let Some((&ps, &pe)) = spans.range(..=at).next_back()
+            && pe >= at
+        {
+            s = ps;
+            e = e.max(pe);
+            spans.remove(&ps);
+        }
+        loop {
+            let Some((&ns, &ne)) = spans.range(at..).next() else { break };
+            if ns > e {
+                break;
+            }
+            e = e.max(ne);
+            spans.remove(&ns);
+        }
+        spans.insert(s, e);
+    }
+    covered
+}
+
+/// How many copies `prune` dropped and kept, for the report.
+static PRUNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Drops the copies a later one in the same send covers, retiring buffers
+/// of their own.
+fn prune(queued: Vec<Queued>) -> Vec<Queued> {
+    if !prune_on() || queued.len() < 2 {
+        return queued;
+    }
+    let spans: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.len)).collect();
+    let covered = covered_by_later(&spans);
+    let mut kept = Vec::with_capacity(queued.len());
+    let mut dropped = 0u64;
+    for (q, covered) in queued.into_iter().zip(covered) {
+        if covered {
+            dropped += 1;
+            if q.arena.is_none() {
+                crate::host::retire(q.buffer);
+            }
+        } else {
+            kept.push(q);
+        }
+    }
+    PRUNED[0].fetch_add(dropped, Ordering::Relaxed);
+    PRUNED[1].fetch_add(kept.len() as u64, Ordering::Relaxed);
+    kept
 }
 
 /// Whether copies wait for a submission ([`send`]).
@@ -1784,7 +1872,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    Some((prune(queued), buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1805,6 +1893,10 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     };
     if crate::cardzones::times() {
         lie(&queued);
+    }
+    let queued = prune(queued);
+    if queued.is_empty() {
+        return;
     }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
@@ -2162,5 +2254,27 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::covered_by_later;
+
+    #[test]
+    fn a_later_copy_covers_an_earlier_one() {
+        // [0,4) then [0,8): the first is covered whole.
+        assert_eq!(covered_by_later(&[(0, 4), (0, 8)]), vec![true, false]);
+        // [0,8) then [0,4): the later one does not cover the earlier.
+        assert_eq!(covered_by_later(&[(0, 8), (0, 4)]), vec![false, false]);
+        // Two later copies cover one together.
+        assert_eq!(covered_by_later(&[(0, 8), (0, 4), (4, 4)]), vec![true, false, false]);
+        // A partial overlap is kept.
+        assert_eq!(covered_by_later(&[(0, 8), (4, 8)]), vec![false, false]);
+        // An exact duplicate is the later one's.
+        assert_eq!(covered_by_later(&[(8, 4), (8, 4)]), vec![true, false]);
+        // A chain: the middle copy is covered by the last; the first is not
+        // (the last covers [2, 8), not [0, 8)).
+        assert_eq!(covered_by_later(&[(0, 8), (2, 6), (1, 7)]), vec![false, true, false]);
     }
 }
