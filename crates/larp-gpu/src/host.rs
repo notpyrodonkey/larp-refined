@@ -122,6 +122,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
+    /// (`false` on AMD `0x1002` by default, overrideable via `LARP_COPY_ENHANCED_BARRIER`).
+    copy_enhanced_barrier: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -629,6 +633,55 @@ pub(crate) struct CopyRef<'a> {
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
+    /// Add the bytes only if later writes do not already cover all of them.
+    /// Reuse the predecessor found by the coverage check. A touching range
+    /// on the left can usually grow in place.
+    fn add_if_uncovered(&mut self, from: u64, mut to: u64, scratch: &mut Vec<u64>) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+
+        let mut extended = None;
+        if let Some((&left, end)) = self.0.range_mut(..=from).next_back() {
+            if *end >= to {
+                return false;
+            }
+            if *end >= from {
+                *end = to;
+                extended = Some(left);
+            }
+        }
+        // The predecessor already accounts for a key at `from`. Existing
+        // spans never touch, so absorbing a successor cannot reach another.
+        scratch.clear();
+        scratch.extend(self.0.range((Excluded(from), Included(to))).map(|(&a, _)| a));
+        if extended.is_some() && scratch.is_empty() {
+            return true;
+        }
+        for &a in scratch.iter() {
+            to = to.max(self.0.remove(&a).unwrap());
+        }
+        self.0.insert(extended.unwrap_or(from), to);
+        true
+    }
+
+    /// A conflicting write starts a new run. Leave this run untouched on
+    /// failure. Otherwise only the two immediate neighbours can touch.
+    fn try_add_disjoint(&mut self, from: u64, mut to: u64) -> bool {
+        let start = match self.0.range(..to).next_back() {
+            Some((_, &end)) if end > from => return false,
+            Some((&left, &end)) if end == from => left,
+            _ => from,
+        };
+        if let Some(right) = self.0.remove(&to) {
+            to = right;
+        }
+        self.0.insert(start, to);
+        true
+    }
+}
+
+// Keep the straightforward, independent operations for the reference planner.
+#[cfg(test)]
+impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
         self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
@@ -813,8 +866,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
                 for &(_, at, end_at, idx) in cluster.iter() {
-                    if !cluster_spans.covers(at, end_at) {
-                        cluster_spans.add(at, end_at, scratch);
+                    if cluster_spans.add_if_uncovered(at, end_at, scratch) {
                         survivors += 1;
                         last_survivor = idx as usize;
                     } else {
@@ -857,41 +909,34 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             run_map.clear();
             *gen_ctr = 1;
         }
-        let mut cur_gen = *gen_ctr;
-        let mut runs: Vec<Vec<usize>> = Vec::new();
+        // At least one copy survived pass 1.
+        let mut runs = vec![Vec::new()];
         for i in 0..n {
             let st = state[i];
             if st == 0 {
                 continue;
             }
-            if st == 1 {
-                if runs.is_empty() {
+            if st == 2 {
+                let (to, at, len) = get(i);
+                let end_at = at.saturating_add(len);
+                let entry = run_map.entry(to).or_default();
+                if entry.gen_id != *gen_ctr {
+                    entry.spans.0.clear();
+                    entry.gen_id = *gen_ctr;
+                }
+                if !entry.spans.try_add_disjoint(at, end_at) {
                     runs.push(Vec::new());
+                    *gen_ctr = gen_ctr.wrapping_add(1);
+                    if *gen_ctr == 0 {
+                        run_map.clear();
+                        *gen_ctr = 1;
+                    }
+                    let first = run_map.entry(to).or_default();
+                    first.gen_id = *gen_ctr;
+                    first.spans.0.clear();
+                    first.spans.0.insert(at, end_at);
                 }
-                runs.last_mut().unwrap().push(i);
-                continue;
             }
-            let (to, at, len) = get(i);
-            let end_at = at + len;
-            let conflict = runs.is_empty()
-                || run_map
-                    .get(&to)
-                    .is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
-            if conflict {
-                runs.push(Vec::new());
-                *gen_ctr = gen_ctr.wrapping_add(1);
-                if *gen_ctr == 0 {
-                    run_map.clear();
-                    *gen_ctr = 1;
-                }
-                cur_gen = *gen_ctr;
-            }
-            let entry = run_map.entry(to).or_default();
-            if entry.gen_id != cur_gen {
-                entry.spans.0.clear();
-                entry.gen_id = cur_gen;
-            }
-            entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
         if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
@@ -905,6 +950,21 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn copy_spans_bridge_neighbours_and_reject_conflicts_without_mutating() {
+        let mut spans = Spans::default();
+        let mut scratch = Vec::new();
+        for start in [0, 8, 16, 24] {
+            assert!(spans.try_add_disjoint(start, start + 4));
+        }
+        assert!(spans.try_add_disjoint(4, 8));
+        assert!(!spans.try_add_disjoint(11, 16));
+        assert_eq!(spans.0, [(0, 12), (16, 20), (24, 28)].into());
+        assert!(spans.add_if_uncovered(10, 24, &mut scratch));
+        assert!(!spans.add_if_uncovered(0, 28, &mut scratch));
+        assert_eq!(spans.0, [(0, 28)].into());
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
@@ -3031,6 +3091,19 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let vendor_id = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or(0, |d| d.VendorId);
+        let copy_enhanced_barrier = copy_enhanced_barrier_for_vendor(
+            vendor_id,
+            std::env::var("LARP_COPY_ENHANCED_BARRIER").ok().as_deref(),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = (vendor_id == AMD_VENDOR_ID),
+            "copy queue: single-list enhanced barrier batching"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3055,6 +3128,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            copy_enhanced_barrier,
         })
     }
 }
@@ -6927,6 +7001,40 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether the swap chain's buffers may be made again: frame generation's
+/// lists must have run, or they may still name a buffer. Said for the first
+/// few refusals and then at each doubling.
+fn before_resize_ready(frame: u64, waited: bool) -> bool {
+    if crate::dlssfg::resize_after_wait(waited) {
+        return true;
+    }
+    not_yet(frame);
+    false
+}
+
+/// Runs `remake` (the swap chain's remake) only when frame generation's lists
+/// have run; `None` when this frame must wait for them.
+fn remaking<T>(frame: u64, waited: bool, remake: impl FnOnce() -> T) -> Option<T> {
+    if !before_resize_ready(frame, waited) {
+        return None;
+    }
+    Some(remake())
+}
+
+/// The warning for a remake held back, said for the first few and then at
+/// each doubling.
+fn not_yet(frame: u64) {
+    static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            frame,
+            times = n,
+            "swap chain: buffers not made again yet, frame generation's lists still run"
+        );
+    }
+}
+
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
@@ -8331,7 +8439,13 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
+        // can trigger 0x887A0006 device hangs on AMD Windows drivers; order
+        // overlapping runs via separate ExecuteCommandLists submissions per Host
+        // when `copy_enhanced_barrier` is false (default on AMD).
+        if copy_submission_path(opt, count, self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -10824,12 +10938,30 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
-        unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
-        }
+        Self::run_then_signal(
+            // SAFETY: a closed list and our queue.
+            || unsafe {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            },
+            // SAFETY: our queue and the caller's fence.
+            || unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) },
+        )?;
         self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
+    }
+
+    /// Runs `exec`, then `signal`. A signal that fails after the run counts as
+    /// sent (`Ok`): the caller must neither reuse nor release what the card
+    /// may still run. A list that did not run is still an error.
+    fn run_then_signal(
+        exec: impl FnOnce() -> windows::core::Result<()>,
+        signal: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        exec()?;
+        if let Err(e) = signal() {
+            tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
+        }
         Ok(())
     }
 
@@ -14612,12 +14744,26 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
-
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: Streamline's count where Streamline owns
+/// it, else three (or `LARP_SWAP_BUFFERS` 2 to 4) so queued frame-generation
+/// presents never starve the title's own present.
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else {
+        static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BUFFERS.get_or_init(|| {
+            let asked = std::env::var("LARP_SWAP_BUFFERS").ok();
+            match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
+                None => 3,
+                Some(Ok(n)) if (2..=4).contains(&n) => n,
+                Some(_) => {
+                    tracing::warn!("swap chain: LARP_SWAP_BUFFERS={} is not 2 to 4; 3 are made", asked.unwrap_or_default());
+                    3
+                }
+            }
+        })
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -14890,6 +15036,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::dlssfg::line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -17138,7 +17285,9 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !before_resize_ready(frame, crate::dlssfg::before_resize()) {
+                return None;
+            }
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -17158,12 +17307,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            let Some(resized) = remaking(frame, crate::dlssfg::before_resize(), || {
+                crate::slfg::resizing();
+                // SAFETY: no back buffer is held; every submission was waited for.
+                unsafe {
+                    p.swap_chain
+                        .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                }
+            }) else {
+                return None;
             };
             match resized {
                 Ok(()) => {
@@ -17402,10 +17554,20 @@ impl Host {
                 ..Default::default()
             };
             // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
+            // and on its queue proxy; else ours, wrapped in AMD's frame
+            // generation swap chain when `LARP_FSR_FG_PROXY=1` asks for it.
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let wrap_amd = |chain: IDXGISwapChain3| -> windows::core::Result<IDXGISwapChain3> {
+                match crate::fsrfg::wrap(chain, &self.queues[crate::queues::GRAPHICS]) {
+                    Ok(amd) => Ok(amd),
+                    Err(Some(ours)) => Ok(ours),
+                    Err(None) => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>(),
+                }
+            };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
@@ -17413,13 +17575,17 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
+                    let swap_chain = factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                        .cast::<IDXGISwapChain3>()?;
+                    wrap_amd(swap_chain)?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => {
+                    let swap_chain = factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?;
+                    wrap_amd(swap_chain)?
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -17465,6 +17631,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                buffers = buffers(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -19436,5 +19603,160 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+}
+
+const AMD_VENDOR_ID: u32 = 0x1002;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Temporary diagnostic escape hatch (`LARP_COPY_ENHANCED_BARRIER`) controlling
+/// whether single-list `D3D12_BARRIER_TYPE_GLOBAL` batching on the COPY queue
+/// is allowed for an adapter. Defaults to `false` on AMD (`0x1002`) where SDMA
+/// `GLOBAL` barriers trigger `0x887A0006`, and `true` on other vendors.
+fn copy_enhanced_barrier_for_vendor(vendor_id: u32, env_val: Option<&str>) -> bool {
+    let is_amd = vendor_id == AMD_VENDOR_ID;
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !is_amd,
+    }
+}
+
+fn copy_submission_path(
+    opt: bool,
+    run_count: usize,
+    allow_enhanced_barrier: bool,
+) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{AMD_VENDOR_ID, CopySubmissionPath, copy_enhanced_barrier_for_vendor, copy_submission_path};
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10de;
+    const INTEL_VENDOR_ID: u32 = 0x8086;
+
+    #[test]
+    fn multi_adapter_decisions_stay_independent_and_pick_expected_submission_paths() {
+        let nv_allow = copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, None);
+        let amd_allow = copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, None);
+        let intel_allow = copy_enhanced_barrier_for_vendor(INTEL_VENDOR_ID, None);
+        assert!(nv_allow);
+        assert!(!amd_allow);
+        assert!(intel_allow);
+
+        assert_eq!(copy_submission_path(true, 3, amd_allow), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 3, nv_allow), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 3, intel_allow), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 2, copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, None)), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 2, copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, None)), CopySubmissionPath::SingleListGlobalBarrier);
+    }
+
+    #[test]
+    fn single_run_or_disabled_batching_always_uses_separate_submissions() {
+        for allow in [false, true] {
+            assert_eq!(copy_submission_path(true, 0, allow), CopySubmissionPath::SeparateExecutePerRun);
+            assert_eq!(copy_submission_path(true, 1, allow), CopySubmissionPath::SeparateExecutePerRun);
+            assert_eq!(copy_submission_path(false, 4, allow), CopySubmissionPath::SeparateExecutePerRun);
+        }
+    }
+
+    #[test]
+    fn explicit_enable_overrides_amd_default_and_select_barrier_path() {
+        for raw in ["1", "on", " TRUE ", "Yes"] {
+            let amd = copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some(raw));
+            let nv = copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some(raw));
+            assert_eq!(copy_submission_path(true, 2, amd), CopySubmissionPath::SingleListGlobalBarrier, "failed for {raw:?}");
+            assert_eq!(copy_submission_path(true, 2, nv), CopySubmissionPath::SingleListGlobalBarrier, "failed for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_disable_overrides_non_amd_default_and_forces_separate_path() {
+        for raw in ["0", "off", " False ", "NO"] {
+            let amd = copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some(raw));
+            let nv = copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some(raw));
+            assert_eq!(copy_submission_path(true, 2, amd), CopySubmissionPath::SeparateExecutePerRun, "failed for {raw:?}");
+            assert_eq!(copy_submission_path(true, 2, nv), CopySubmissionPath::SeparateExecutePerRun, "failed for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn empty_or_unknown_values_fall_back_to_vendor_default() {
+        for raw in ["", "   ", "maybe", "2"] {
+            assert!(!copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some(raw)), "failed for {raw:?}");
+            assert!(copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some(raw)), "failed for {raw:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{before_resize_ready, remaking};
+
+    #[test]
+    fn a_timeout_does_not_call_the_remake() {
+        let mut remade = 0;
+        let resized = remaking(0, false, || {
+            remade += 1;
+        });
+        assert!(resized.is_none());
+        assert_eq!(remade, 0, "the buffers were made again before the lists ran");
+
+        let resized = remaking(0, true, || {
+            remade += 1;
+        });
+        assert!(resized.is_some());
+        assert_eq!(remade, 1, "a completed wait did not let the remake run");
+    }
+
+    #[test]
+    fn a_completed_wait_lets_the_remake_run() {
+        assert!(before_resize_ready(0, true));
+        assert!(!before_resize_ready(0, false));
+    }
+}
+
+#[cfg(test)]
+mod run_own_tests {
+    use super::Host;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn a_failed_signal_counts_as_sent() {
+        let mut signalled = false;
+        let result = Host::run_then_signal(
+            || Ok(()),
+            || {
+                signalled = true;
+                Err(windows::core::Error::from(E_FAIL))
+            },
+        );
+        assert!(result.is_ok());
+        assert!(signalled);
+    }
+
+    #[test]
+    fn a_list_that_did_not_run_is_still_an_error() {
+        let mut signalled = false;
+        let result = Host::run_then_signal(
+            || Err(windows::core::Error::from(E_FAIL)),
+            || {
+                signalled = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!signalled);
     }
 }

@@ -147,7 +147,7 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
             crate::dlssfg::generated_each() + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
+            matches!(g, crate::dlssfg::Generator::Fsr) && crate::fsrfg::proxy(),
         ),
         None => (0, "", false, false),
     }
