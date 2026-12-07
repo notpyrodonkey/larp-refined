@@ -109,6 +109,61 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// Parse an opt-in boolean environment variable (`1`, `on`, `true`, `yes` enable;
+/// unset or any other value stays off).
+fn rt_env_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on top-level
+/// acceleration structures (`LARP_RT_FAST_BUILD_TLAS`, opt-in default OFF):
+/// applied in [`header`] so `prebuild` and `build` agree on TLAS and scratch sizes.
+#[inline]
+fn fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_TLAS").ok().as_deref());
+        if on {
+            tracing::info!("opt-in PREFER_FAST_BUILD enabled for top-level RT structures (LARP_RT_FAST_BUILD_TLAS)");
+        }
+        on
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on dynamic/refittable
+/// bottom-level acceleration structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`,
+/// `LARP_RT_FAST_BUILD_DYNAMIC_BLAS`, opt-in default OFF): applied in [`header`] so
+/// `prebuild`, initial `build`, and `PERFORM_UPDATE` always agree on BLAS and scratch
+/// sizes, leaving static world BLASes on `PREFER_FAST_TRACE`.
+#[inline]
+fn fast_build_dynamic_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_DYNAMIC_BLAS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "opt-in PREFER_FAST_BUILD enabled for dynamic bottom-level RT structures (LARP_RT_FAST_BUILD_DYNAMIC_BLAS)"
+            );
+        }
+        on
+    })
+}
+
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+
+#[inline]
+fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas: bool) -> u32 {
+    let flags = raw_flags & 0x3F;
+    let force_fast = (top && fast_tlas)
+        || (!top && fast_dynamic_blas && flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0);
+    if force_fast { (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD } else { flags }
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -1184,7 +1239,7 @@ fn end_at(at: u64) {
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1404,7 +1459,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire_release(usize::try_from(b.len).unwrap_or(usize::MAX), b.resource);
         }
     }
 }
@@ -1599,8 +1654,12 @@ pub(crate) fn freed(at: u64) -> bool {
         }
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
-        // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        // (a reserved block's memory goes once no span of it is left either;
+        // preserve left-to-right tuple drop order: resource before sparse)
+        crate::host::retire_release(
+            usize::try_from(block.width).unwrap_or(usize::MAX),
+            (block.resource, block.sparse),
+        );
         return false;
     }
     if !title {
@@ -1792,7 +1851,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     Some(resource)
 }
@@ -1810,8 +1869,8 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
+        let mut guard = heap_slots();
+        if let Some(s) = guard.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
@@ -1820,13 +1879,19 @@ fn shown_built(
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
+            let mut retired_holds = Vec::new();
+            let mut retired_spans = Vec::new();
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    retired_holds.push(old);
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    retired_spans.push(old);
                 }
+            }
+            drop(guard);
+            if !retired_holds.is_empty() || !retired_spans.is_empty() {
+                crate::host::retire_release(0, (retired_holds, retired_spans));
             }
             return;
         }
@@ -1848,31 +1913,40 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
+        let (retired_built, handles): (Option<Shown>, Vec<u64>) = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
-            }
-            s.by_handle
+            let retired_built = s.built.insert(self.dest, shown);
+            let handles = s
+                .by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
                 .map(|(&h, _)| h)
-                .collect()
+                .collect();
+            (retired_built, handles)
         };
+        if let Some(old) = retired_built {
+            crate::host::retire_release(0, old);
+        }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+            let mut retired_stale = Vec::new();
+            {
+                let mut s = heap_slots();
+                if let Some(s) = s.as_mut() {
+                    for h in &stale {
+                        if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                            retired_stale.push(old);
+                        }
                     }
                 }
+            }
+            if !retired_stale.is_empty() {
+                crate::host::retire_release(0, retired_stale);
             }
         }
         for handle in now {
@@ -1902,16 +1976,20 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
+    let mut retired_stale = Vec::new();
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                retired_stale.push(old);
             }
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
+    if !retired_stale.is_empty() {
+        crate::host::retire_release(0, retired_stale);
+    }
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
@@ -2581,7 +2659,13 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    Ok(Header {
+        top,
+        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+        count,
+        descs,
+    })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -5288,5 +5372,43 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+
+    #[test]
+    fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+            effective_flags, rt_env_opt_in,
+        };
+
+        assert!(rt_env_opt_in(Some("1")));
+        assert!(rt_env_opt_in(Some(" on ")));
+        assert!(rt_env_opt_in(Some("TRUE")));
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!rt_env_opt_in(off), "{off:?}");
+        }
+
+        let dynamic_raw = ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+        let static_raw = ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+
+        assert_eq!(effective_flags(true, dynamic_raw, false, false), dynamic_raw & 0x3F);
+        assert_eq!(effective_flags(false, dynamic_raw, false, false), dynamic_raw & 0x3F);
+
+        assert_eq!(
+            effective_flags(true, dynamic_raw, true, false),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, dynamic_raw, true, false), dynamic_raw & 0x3F);
+
+        assert_eq!(
+            effective_flags(false, dynamic_raw, false, true),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        let update_raw = PERFORM_UPDATE | PREFER_FAST_TRACE;
+        assert_eq!(
+            effective_flags(false, update_raw, false, true),
+            (update_raw & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, static_raw, false, true), static_raw & 0x3F);
     }
 }

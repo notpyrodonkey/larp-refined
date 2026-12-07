@@ -245,12 +245,34 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     }
 }
 
+fn drain_ready_in_place<T>(
+    list: &mut Vec<T>,
+    keep: &mut Vec<T>,
+    done: &mut Vec<T>,
+    mut is_ready: impl FnMut(&T) -> bool,
+) {
+    if list.is_empty() || !list.iter().any(&mut is_ready) {
+        return;
+    }
+    keep.clear();
+    for item in list.drain(..) {
+        if is_ready(&item) {
+            done.push(item);
+        } else {
+            keep.push(item);
+        }
+    }
+    list.extend(keep.drain(..));
+}
+
 struct SubmitWindow {
     active: Vec<u64>,
     retired_contiguous: u64,
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
     pending_release: Vec<(u64, ReleaseEntry)>,
+    keep_retired: Vec<(u64, Retired)>,
+    keep_release: Vec<(u64, ReleaseEntry)>,
 }
 
 impl SubmitWindow {
@@ -261,6 +283,8 @@ impl SubmitWindow {
             retired_out_of_order: Vec::new(),
             pending_retired: Vec::new(),
             pending_release: Vec::new(),
+            keep_retired: Vec::new(),
+            keep_release: Vec::new(),
         }
     }
 
@@ -288,19 +312,25 @@ impl SubmitWindow {
         let ready_retired = if self.pending_retired.is_empty() {
             Vec::new()
         } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_retired)
-                .into_iter()
-                .partition(|(need, _)| *need <= settled);
-            self.pending_retired = keep;
+            let mut ready = Vec::new();
+            drain_ready_in_place(
+                &mut self.pending_retired,
+                &mut self.keep_retired,
+                &mut ready,
+                |(need, _)| *need <= settled,
+            );
             ready.into_iter().map(|(_, obj)| obj).collect()
         };
         let ready_release = if self.pending_release.is_empty() {
             Vec::new()
         } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
-                .into_iter()
-                .partition(|(need, _)| *need <= settled);
-            self.pending_release = keep;
+            let mut ready = Vec::new();
+            drain_ready_in_place(
+                &mut self.pending_release,
+                &mut self.keep_release,
+                &mut ready,
+                |(need, _)| *need <= settled,
+            );
             ready.into_iter().map(|(_, entry)| entry).collect()
         };
         (ready_retired, ready_release)
@@ -1591,10 +1621,10 @@ pub(crate) fn retire<T: 'static>(object: T) {
 type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
     Mutex::new(std::collections::BTreeMap::new());
-/// Approximate upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// Approximate GPU/upload bytes currently queued in `larp-reaper`; batches that
+/// would push retained memory over `REAPER_BYTE_BUDGET` drop excess inline.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -1680,8 +1710,9 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// uploads/textures/shadows) is handed to the bounded `larp-reaper` worker when
+/// enabled and within `REAPER_BYTE_BUDGET`, falling back to inline drop for
+/// over-budget excess without stalling `relay_worker` on budgeted batches.
 fn bury(finished: u64) {
     let done: std::collections::BTreeMap<u64, Vec<Retired>> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1726,17 +1757,36 @@ fn bury(finished: u64) {
     }
     let count: usize = release_buckets.values().map(Vec::len).sum();
     let mut release_done = Vec::with_capacity(count);
-    let mut batch_bytes = 0usize;
     for (_, mut entries) in release_buckets {
-        for &(b, _) in &entries {
-            batch_bytes = batch_bytes.saturating_add(b);
-        }
         release_done.append(&mut entries);
     }
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
+        bury_release_with(tx, release_done);
+    } else {
+        drop(release_done);
+    }
+}
+
+fn bury_release_with(
+    tx: &std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>,
+    mut release_done: Vec<ReleaseEntry>,
+) {
+    let batch_bytes = release_done
+        .iter()
+        .fold(0usize, |acc, (b, _)| acc.saturating_add(*b));
+    if batch_bytes == 0 {
+        if let Err(
+            std::sync::mpsc::TrySendError::Full((_, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((_, batch)),
+        ) = tx.try_send((0, release_done))
+        {
+            drop(batch);
+        }
+        return;
+    }
+    if batch_bytes <= REAPER_BYTE_BUDGET {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
         if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
             if let Err(
@@ -1753,7 +1803,49 @@ fn bury(finished: u64) {
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
-    drop(release_done);
+    // Partial budget admission: offload entries that fit within remaining
+    // REAPER_BYTE_BUDGET (plus zero-byte entries) so huge VRAM evictions
+    // stay bounded without forcing the entire batch inline on `relay_worker`.
+    let mut reserved = 0usize;
+    let mut offload = Vec::new();
+    let mut inline = Vec::new();
+    for entry in release_done.drain(..) {
+        let b = entry.0;
+        if b == 0 {
+            offload.push(entry);
+        } else if b <= REAPER_BYTE_BUDGET {
+            let mut took = false;
+            let _ = REAPER_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = cur.checked_add(b)?;
+                if next <= REAPER_BYTE_BUDGET {
+                    took = true;
+                    Some(next)
+                } else {
+                    None
+                }
+            });
+            if took {
+                reserved = reserved.saturating_add(b);
+                offload.push(entry);
+            } else {
+                inline.push(entry);
+            }
+        } else {
+            inline.push(entry);
+        }
+    }
+    if !offload.is_empty()
+        && let Err(
+            std::sync::mpsc::TrySendError::Full((bytes, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+        ) = tx.try_send((reserved, offload))
+    {
+        if bytes != 0 {
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        drop(batch);
+    }
+    drop(inline);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
@@ -7845,14 +7937,27 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            // Those whose submission has finished give their allocators back
+            // and drop held shadows outside `SMALL_LISTS`.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    if dropped_held.is_empty() {
+                        dropped_held = std::mem::take(held);
+                    } else {
+                        dropped_held.append(held);
+                    }
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop((dropped_leases, dropped_held));
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8036,11 +8141,18 @@ impl Host {
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
+            let mut retired_bytes: usize = 0;
+            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retire(send.upload);
+                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_up.push(send.upload);
                 }
-                retire(send.copy);
+                retired_shadows.push(send.copy);
+            }
+            if !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release(retired_bytes, (retired_up, retired_shadows));
             }
         }
         owned
@@ -8376,14 +8488,8 @@ impl Host {
         // queue runs behind the copies: the upload memory, and the buffer
         // written (a piece's own buffer is let go when its piece's release
         // has settled, which can be before the copy has run).
-        if crate::perf_flags::opt_copy_batch() {
-            retire(copies);
-        } else {
-            for c in copies {
-                retire(c.from);
-                retire(c.to);
-            }
-        }
+        let retired_bytes: usize = copies.iter().fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+        retire_release(retired_bytes, copies);
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -8524,10 +8630,16 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
         }
         // Until this submission has finished (it is counted started).
+        let mut retired_buffers = Vec::new();
+        let mut retired_bytes: usize = 0;
         for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
+            if let Some((buffer, bytes)) = upload.into_buffer() {
+                retired_bytes = retired_bytes.saturating_add(bytes);
+                retired_buffers.push(buffer);
             }
+        }
+        if !retired_buffers.is_empty() {
+            retire_release(retired_bytes, retired_buffers);
         }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
@@ -8694,8 +8806,8 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
+        if !buffers.is_empty() {
+            retire_release(0, buffers);
         }
         drop(seen);
         drop(ops);
@@ -8805,10 +8917,12 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
-        }
+        // (`uploads` drops `u.buffer` and `u.host` in one batched release.)
+        let bytes: usize = uploads
+            .iter()
+            .filter(|u| std::sync::Arc::strong_count(&u.host) == 1)
+            .fold(0usize, |acc, u| acc.saturating_add(usize::try_from(u.host.bytes()).unwrap_or(usize::MAX)));
+        retire_release(bytes, uploads);
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -9731,8 +9845,7 @@ impl Host {
         let _zone = larp_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
-        let mut pieces: Vec<Piece> = Vec::new();
-        {
+        let (differs_ptr, dwords, table_ptr, fetched_ptr, slots, brought) = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(work) = work.as_ref() else {
                 return false;
@@ -9740,72 +9853,83 @@ impl Host {
             let Some(inflight) = &work.inflight else {
                 return false;
             };
-            let dwords = (work.differs.2 / 4) as usize;
-            // SAFETY: the mappings of the results and the tickets. The
-            // compares and fetches of these plans have run, and their dwords
-            // are given to no other plan before these are done with
-            // (`card_done`).
-            let (differs, table) = unsafe {
-                (
-                    std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
-                    std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords),
-                )
-            };
-            let slots = inflight.fetched.2;
-            for plan in plans {
-                if plan.ranges.is_empty() {
-                    continue;
-                }
-                if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
-                    return false;
-                }
-                // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
-                for r in &plan.ranges {
-                    let copy = Arc::as_ptr(&r.shadow) as usize;
-                    for p in 0..r.span.pieces {
-                        let at = (r.at + p) as usize;
-                        let (Some(&flag), Some(&entry)) = (differs.get(at), table.get(at)) else {
+            (
+                work.differs.1,
+                (work.differs.2 / 4) as usize,
+                inflight.table.1,
+                inflight.fetched.1,
+                inflight.fetched.2,
+                inflight.brought.clone(),
+            )
+        };
+        // Outside `CARD_WORK.lock()`: `differs`, `table`, and `fetched` slots
+        // for these plans are never reused before `inflight_tickets_landed` and
+        // `card_done` run on this thread after `relay_card_inflight` returns.
+        // SAFETY: the mappings of the results and the tickets; the compares and
+        // fetches of these plans have run.
+        let (differs, table) = unsafe {
+            (
+                std::slice::from_raw_parts(differs_ptr as *const u32, dwords),
+                std::slice::from_raw_parts((table_ptr as *const u32).add(1), dwords),
+            )
+        };
+        let mut pieces: Vec<Piece> = Vec::new();
+        for plan in plans {
+            if plan.ranges.is_empty() {
+                continue;
+            }
+            if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
+                return false;
+            }
+            // Pieces (copy, number) the compare flagged, with their ticket.
+            let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+            let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+            for r in &plan.ranges {
+                let copy = Arc::as_ptr(&r.shadow) as usize;
+                for p in 0..r.span.pieces {
+                    let at = (r.at + p) as usize;
+                    let (Some(&flag), Some(&entry)) = (differs.get(at), table.get(at)) else {
+                        return false;
+                    };
+                    if flag != 0 {
+                        if entry == INFLIGHT_NONE {
                             return false;
-                        };
-                        if flag != 0 {
-                            if entry == INFLIGHT_NONE {
-                                return false;
-                            }
-                            if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
-                                INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
-                                return false;
-                            }
-                            tickets.insert((copy, r.span.first + p), entry);
                         }
-                        flags.push((copy, r.span.first + p, flag != 0));
+                        if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
+                            INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
+                        tickets.insert((copy, r.span.first + p), entry);
                     }
+                    flags.push((copy, r.span.first + p, flag != 0));
                 }
-                let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
-                for r in &plan.ranges {
-                    let copy = Arc::as_ptr(&r.shadow) as usize;
-                    for p in 0..r.span.pieces {
-                        let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
-                            continue;
-                        }
-                        let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo >= hi || !seen.insert((copy, lo, hi)) {
-                            continue;
-                        }
-                        let from = inflight_piece_from(&r.span, p);
-                        let Some(&k) = tickets.get(&(copy, piece)) else {
-                            return false;
-                        };
-                        if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
-                            return false;
-                        }
-                        let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
+            }
+            let fetched = flagged_pieces(&flags);
+            let mut seen = std::collections::HashSet::new();
+            for r in &plan.ranges {
+                let copy = Arc::as_ptr(&r.shadow) as usize;
+                for p in 0..r.span.pieces {
+                    let piece = r.span.first + p;
+                    if !fetched.contains(&(copy, piece)) {
+                        continue;
+                    }
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    if lo >= hi || !seen.insert((copy, lo, hi)) {
+                        continue;
+                    }
+                    let from = inflight_piece_from(&r.span, p);
+                    let Some(&k) = tickets.get(&(copy, piece)) else {
+                        return false;
+                    };
+                    if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
+                        return false;
+                    }
+                    let slot = fetched_ptr + (k % slots) as usize * INFLIGHT_SLOT as usize;
+                    if brought.is_empty() {
+                        pieces.push((r.shadow.clone(), lo, hi, slot + (lo - from), plan.sent_as));
+                    } else {
                         // Bytes a fetch the old way brought after this flight ran.
-                        let newer: Vec<(usize, usize)> = inflight
-                            .brought
+                        let newer: Vec<(usize, usize)> = brought
                             .iter()
                             .filter(|b| b.3 >= plan.sent_as && Arc::ptr_eq(&b.0, &r.shadow) && b.1 < hi && b.2 > lo)
                             .map(|b| (b.1, b.2))
@@ -9815,6 +9939,35 @@ impl Host {
                         }
                     }
                 }
+            }
+        }
+        // Mirror `relay_card_back`: batch unique per-shadow `(lo, hi)` spans
+        // into `shadow.opening(...)` right before merging, avoiding per-piece
+        // `VirtualProtect` + TLB shootdown IPIs while preserving `pieces` order.
+        if !pieces.is_empty() {
+            let mut by_shadow: FastMap<usize, (&Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
+                FastMap::default();
+            for (shadow, lo, hi, _, _) in &pieces {
+                by_shadow
+                    .entry(Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| (shadow, Vec::new()))
+                    .1
+                    .push((*lo, *hi));
+            }
+            for (_, (shadow, mut spans)) in by_shadow {
+                spans.sort_unstable();
+                let mut write = 0usize;
+                for i in 1..spans.len() {
+                    let (a, b) = spans[i];
+                    if a <= spans[write].1 {
+                        spans[write].1 = spans[write].1.max(b);
+                    } else {
+                        write += 1;
+                        spans[write] = (a, b);
+                    }
+                }
+                spans.truncate(write + 1);
+                shadow.opening(spans.into_iter().map(|(lo, hi)| (lo, hi - lo)));
             }
         }
         // Outside the lock: no slot of these plans is written over before
@@ -10689,11 +10842,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
@@ -10742,10 +10895,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10757,8 +10910,18 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && !SWEEPING.swap(true, Ordering::Acquire)
+        {
+            struct ResetSweeping;
+            impl Drop for ResetSweeping {
+                fn drop(&mut self) {
+                    SWEEPING.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetSweeping;
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10793,7 +10956,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10801,6 +10963,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10839,8 +11005,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -17140,7 +17304,7 @@ impl Host {
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
-                retire(panel);
+                retire_release(0, panel);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
