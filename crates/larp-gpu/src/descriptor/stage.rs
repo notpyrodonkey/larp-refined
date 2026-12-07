@@ -490,6 +490,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// As [`Kept::is_texture`].
+    is_texture: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -509,9 +511,16 @@ struct Order {
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
+    /// Reused storage for entries made ready by the next retirement.
+    ready: Vec<Ended>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order {
+    serial: 0,
+    live: BTreeSet::new(),
+    ended: VecDeque::new(),
+    ready: Vec::new(),
+});
 
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
@@ -532,13 +541,23 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready);
+        debug_assert!(ready.is_empty());
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
                 ready.push(ended);
             }
         }
         ready
+    }
+
+    /// Keeps the capacity of a small retirement batch for the next one.
+    /// The entries must already have been dropped outside ORDER's lock.
+    fn recycle_ready(&mut self, ready: Vec<Ended>) {
+        debug_assert!(ready.is_empty());
+        if ready.capacity() > self.ready.capacity() {
+            self.ready = ready;
+        }
     }
 }
 
@@ -613,11 +632,14 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
+fn let_go(mut ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
         crate::host::reap_now(0, ready);
     } else {
-        drop(ready);
+        // Drop resources before taking ORDER again: their destructors may
+        // retire other staged objects.
+        ready.clear();
+        ORDER.lock().unwrap_or_else(|e| e.into_inner()).recycle_ready(ready);
     }
 }
 
@@ -914,6 +936,9 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// It views a texture (`super::host::is_texture_view`), found at its
+    /// making: a bind asks it of every entry it takes.
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1228,11 +1253,63 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
-/// The slot of the view record `r` names, if a kept view of the table
-/// answers for it or it carries the slot of a view of per-frame memory
-/// whose set still has it: one load each. (A bind whose list named the
-/// slot already names it so; the first use in a list asks [`take`].)
-pub(crate) fn quick(r: &Record) -> Option<Quick> {
+/// Decoded payload carried in a `Record`'s five carried words, computed once
+/// per record lookup to avoid hashing `carried_words` repeatedly across
+/// `bytes_word`, `quick`, `take`, and `find`.
+pub(crate) enum DecodedCarried {
+    None,
+    Bytes(u64, u32),
+    Entry(u32, u32),
+    Slot(Carried),
+}
+
+/// Decodes `r.carried` once, validating its `KeyHasher` checksum at most once.
+pub(crate) fn decode_carried(r: &Record) -> DecodedCarried {
+    let [w0, w1, w2, position, check] = r.carried;
+    if check == 0 {
+        return DecodedCarried::None;
+    }
+    match position {
+        BYTES => {
+            let at = u64::from(w1) | u64::from(w2) << 32;
+            if bytes_words(r, at, w0)[4] == check {
+                DecodedCarried::Bytes(at, w0)
+            } else {
+                DecodedCarried::None
+            }
+        }
+        ENTRY => {
+            if w2 == 0 && entry_words(r, w0, w1)[4] == check {
+                DecodedCarried::Entry(w0, w1)
+            } else {
+                DecodedCarried::None
+            }
+        }
+        _ => {
+            let serial = u64::from(w1) | u64::from(w2) << 32;
+            if serial == 0 {
+                return DecodedCarried::None;
+            }
+            let Some(heap) = heap() else {
+                return DecodedCarried::None;
+            };
+            let Some(index) = heap.base.checked_add(w0) else {
+                return DecodedCarried::None;
+            };
+            let c = Carried { index, slot: w0, serial, position };
+            if carried_words(r, &c)[4] != check {
+                return DecodedCarried::None;
+            }
+            match heap.owner.get(w0 as usize) {
+                Some(owner) if owner.load(Acquire) == serial => DecodedCarried::Slot(c),
+                _ => DecodedCarried::None,
+            }
+        }
+    }
+}
+
+/// [`quick`] reusing an already-decoded [`DecodedCarried`].
+pub(crate) fn quick_decoded(r: &Record, decoded: &DecodedCarried) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let key = entry_made(r.i)?.key.load(Acquire);
@@ -1245,11 +1322,13 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
-                && let Some(c) = carried(r)
+                && let DecodedCarried::Slot(c) = decoded
             {
                 return Some(Quick { index: c.index, texture: false, carried: true });
             }
-            let (i, generation) = carried_entry(r)?;
+            let DecodedCarried::Entry(i, generation) = *decoded else {
+                return None;
+            };
             let key = PLACED_TABLE.made(i)?.key.load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, generation).then_some(Quick {
@@ -1262,8 +1341,18 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// The slot of the view record `r` names, if a kept view of the table
+/// answers for it or it carries the slot of a view of per-frame memory
+/// whose set still has it: one load each. (A bind whose list named the
+/// slot already names it so; the first use in a list asks [`take_decoded`].)
+#[cfg(feature = "diagnostics")]
+pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    let decoded = decode_carried(r);
+    quick_decoded(r, &decoded)
+}
+
 /// A slot carried in a record ([`carry`]).
-struct Carried {
+pub(crate) struct Carried {
     index: u32,
     slot: u32,
     serial: u64,
@@ -1294,16 +1383,6 @@ fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
 }
 
-/// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
-/// it carries one.
-fn carried_entry(r: &Record) -> Option<(u32, u32)> {
-    let [i, generation, hi, position, check] = r.carried;
-    if check == 0 || position != ENTRY || hi != 0 {
-        return None;
-    }
-    (entry_words(r, i, generation)[4] == check).then_some((i, generation))
-}
-
 /// The place a record carries for bytes of the fed heap in place of a
 /// slot: the words before it are their length and their address.
 const BYTES: u32 = 0xFFFF_FD00;
@@ -1317,6 +1396,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
@@ -1324,25 +1404,6 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     }
     let at = u64::from(lo) | u64::from(hi) << 32;
     (bytes_words(r, at, len)[4] == check).then_some((at, len))
-}
-
-/// The slot record `r` carries, if it carries one whose set has it still.
-fn carried(r: &Record) -> Option<Carried> {
-    let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
-        return None;
-    }
-    let heap = heap()?;
-    let c = Carried {
-        index: heap.base.checked_add(slot)?,
-        slot,
-        serial: u64::from(lo) | u64::from(hi) << 32,
-        position,
-    };
-    if carried_words(r, &c)[4] != check || c.serial == 0 {
-        return None;
-    }
-    (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1421,6 +1482,15 @@ impl Taken {
         }
     }
 
+    /// Whether its view is of a texture (`super::host::is_texture_view`),
+    /// as found at its making: with no look at the title's resource.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => live_ref(*f).is_texture,
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1473,31 +1543,33 @@ pub(crate) enum Got {
     Other(View),
 }
 
-/// The entry of a table's list for record `r` (no constant buffer view:
-/// those are the draw's): its staged view, found or made now, for the list
-/// `live`, which is live ([`Live::begin`]): what it gives stands until that
-/// list ends. Nothing is taken for the list: no lock of what is found, no
-/// reference count.
-pub(crate) fn take(r: &Record, live: &Live) -> Got {
+/// [`take`] reusing an already-decoded [`DecodedCarried`].
+pub(crate) fn take_decoded(r: &Record, decoded: &DecodedCarried, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
-            if let Some(c) = carried(r)
-                && let Some(taken) = take_carried(&c)
+            if let DecodedCarried::Slot(c) = decoded
+                && let Some(taken) = take_carried(c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            take_entry_decoded(r, decoded, true)
         }
-        MIP => take_entry(r, true),
+        MIP => take_entry_decoded(r, decoded, true),
         _ => Got::Gone,
     }
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
-/// the list `live`, as [`take`].
+/// the list `live`, as [`take_decoded`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
+    let decoded = decode_carried(r);
+    find_decoded(r, &decoded, live)
+}
+
+/// [`find`] reusing an already-decoded [`DecodedCarried`].
+pub(crate) fn find_decoded(r: &Record, decoded: &DecodedCarried, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
@@ -1505,14 +1577,20 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
-            Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+        PLACED => match decoded {
+            DecodedCarried::Slot(c) => match take_carried(c) {
+                Some(taken) => Some(taken),
+                None => match take_entry_decoded(r, decoded, false) {
+                    Got::Staged(taken) => Some(taken),
+                    _ => None,
+                },
+            },
+            _ => match take_entry_decoded(r, decoded, false) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
             },
         },
-        MIP => match take_entry(r, false) {
+        MIP => match take_entry_decoded(r, decoded, false) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1620,7 +1698,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1661,8 +1739,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
-fn take_entry(r: &Record, make: bool) -> Got {
-    let Some((i, generation)) = carried_entry(r) else {
+fn take_entry_decoded(r: &Record, decoded: &DecodedCarried, make: bool) -> Got {
+    let DecodedCarried::Entry(i, generation) = *decoded else {
         return take_placed(r.i, r.generation, make);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
@@ -1700,7 +1778,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1949,9 +2027,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
+        is_texture,
         key,
         range,
         stamp,
@@ -2140,6 +2220,7 @@ impl Mine {
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
+            is_texture: super::host::is_texture_view(&view),
             view,
             slot,
             index: heap.base + slot,
@@ -3000,6 +3081,7 @@ mod sweep_incremental_tests {
                 why: 0,
             },
             view: View::Constant(0, 256),
+            is_texture: false,
             key,
             range,
             stamp: 0,
@@ -3107,7 +3189,7 @@ mod sweep_incremental_tests {
         assert!(retired.len() >= REAPED_FROM);
 
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() };
         // While a live list exists, the batch waits together.
         order.live.insert(5);
         let ready_while_live = order.retire_batch(retired);
@@ -3119,5 +3201,51 @@ mod sweep_incremental_tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+}
+
+#[cfg(test)]
+mod ready_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_buffer_capacity_is_reused() {
+        let mut order = Order {
+            serial: 0,
+            live: BTreeSet::new(),
+            ended: VecDeque::new(),
+            ready: Vec::with_capacity(32),
+        };
+
+        let first = order.ready();
+        let capacity = first.capacity();
+        assert!(capacity >= 32);
+        order.recycle_ready(first);
+
+        let second = order.ready();
+        assert!(second.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod decode_carried_tests {
+    use super::*;
+
+    #[test]
+    fn decode_carried_matches_bytes_entry_and_rejects_corrupt_check() {
+        let mut r = Record { i: 0x1234, generation: (PLACED << KIND_SHIFT) | 7, carried: [0; 5] };
+        assert!(matches!(decode_carried(&r), DecodedCarried::None));
+
+        r.carried = bytes_words(&r, 0x10_0000_2040, 0x180);
+        assert!(matches!(decode_carried(&r), DecodedCarried::Bytes(0x10_0000_2040, 0x180)));
+
+        r.carried[4] ^= 0x10;
+        assert!(matches!(decode_carried(&r), DecodedCarried::None));
+
+        r.carried = entry_words(&r, 42, 9);
+        assert!(matches!(decode_carried(&r), DecodedCarried::Entry(42, 9)));
+
+        r.carried[2] = 1;
+        assert!(matches!(decode_carried(&r), DecodedCarried::None));
     }
 }
