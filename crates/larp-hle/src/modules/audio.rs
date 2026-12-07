@@ -1370,6 +1370,7 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                super::placement::background_thread();
                 // Fading voices decode to denormal floats otherwise.
                 super::placement::console_float_mode();
                 #[cfg(windows)]

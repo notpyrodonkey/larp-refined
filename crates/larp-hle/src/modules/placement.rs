@@ -213,28 +213,53 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
-/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// Secondary L3 domain mask on symmetric multi-CCD CPUs (e.g. 5900X `CCD1` `12–23`)
+/// when all cores belong to the same class so title/frame threads remain across all
+/// `allowed` CPUs while heavy background workers stay isolated to the secondary CCD.
+fn secondary_l3_mask(caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
+    let largest = caches.iter().filter(|(_, m)| *m & allowed != 0).map(|(s, _)| *s).max()?;
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(s, m)| *s == largest && *m & allowed != 0)
+        .map(|(_, m)| *m & allowed)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    if masks.len() < 2 {
+        return None;
+    }
+    let sec = *masks.last()?;
+    ((sec.count_ones() >= BG_MIN_CPUS) && ((allowed & !sec).count_ones() >= 8)).then_some(sec)
+}
+
+/// Level-3 cache entries (`size, processor_mask`) over `fast` in group 0.
+fn l3_caches(fast: u64) -> Vec<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
-        .collect();
+        .collect()
+}
+
+/// The host's better cores, as a mask of their processors: of its cores of
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
+/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
+/// does not describe its cores or has several processor groups.
+fn better() -> Option<(u64, Vec<(u64, u64)>)> {
+    let cores = classed_cores().ok()?;
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let caches = l3_caches(fast);
     let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let best = if under & fast != 0 { under & fast } else { fast };
+    Some((best, caches))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -259,7 +284,7 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// `LARP_CORES` (`fast`, `ccd`, `title` or `free`), as [`larp_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "title", "free"]) {
@@ -270,15 +295,41 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
+/// Minimum non-frame logical processors required before isolating background
+/// workers (`dstorage` decompression, `larp-reaper`, XMA audio decoding).
+const BG_MIN_CPUS: u32 = 4;
+
+fn background_mask_for(allowed: u64, wanted: u64, caches: &[(u64, u64)], bg_free: bool) -> Option<usize> {
+    if bg_free || wanted == 0 {
+        return None;
+    }
+    if wanted == allowed {
+        return secondary_l3_mask(caches, allowed).map(|m| m as usize);
+    }
+    let other = allowed & !wanted;
+    (other.count_ones() >= BG_MIN_CPUS).then_some(other as usize)
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// bound to, and has the layer's frame/background threads bound as they start.
+/// Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    let (frame, bg) = masks();
+    if frame.is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    if bg.is_some() {
+        larp_gpu::on_background_thread(background_thread);
+    }
+}
+
+/// The processors for frame-critical threads (`0`) and background worker
+/// threads (`1`), computed once in [`Mode::Fast`].
+fn masks() -> (Option<usize>, Option<usize>) {
+    static MASKS: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
+    *MASKS.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { (None, None) })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -286,39 +337,55 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
+    masks().0
 }
 
-fn chosen() -> Option<usize> {
+/// The non-frame / secondary-CCD processors (E-cores on hybrid Intel CPUs, or
+/// the secondary L3 CCD on multi-CCD AMD CPUs) reserved for heavy background
+/// workers (`dstorage` decompression, `larp-reaper`, and XMA audio decoding)
+/// when at least [`BG_MIN_CPUS`] logical processors qualify. Opt out with
+/// `LARP_BG_CORES=free`.
+fn bg_bound_to() -> Option<usize> {
+    masks().1
+}
+
+fn chosen() -> (Option<usize>, Option<usize>) {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return (None, None);
     }
-    let Some(better) = better() else {
+    let Some((better, caches)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return (None, None);
     };
+    let bg_free = std::env::var("LARP_BG_CORES")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
+    let bg = background_mask_for(allowed as u64, wanted, &caches, bg_free);
     if wanted == 0 || wanted == allowed as u64 {
+        let bg_desc = bg.map_or_else(|| "free".to_string(), |m| listed(m as u64));
         tracing::info!(
             processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
+            bg = bg_desc,
+            "thread placement: the host's cores are all alike for title/frame threads; title stays free while \
+             background storage/XMA/reaper workers use bg"
         );
-        return None;
+        return (None, bg);
     }
+    let bg_desc = bg.map_or_else(|| "free".to_string(), |m| listed(m as u64));
     tracing::info!(
         bound = listed(wanted),
+        bg = bg_desc,
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; background storage/XMA/reaper workers use bg when isolated, and all other threads run on free"
     );
-    Some(wanted as usize)
+    (Some(wanted as usize), bg)
 }
 
 /// Whose a bound thread is.
@@ -420,6 +487,25 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Logical processor count reserved for isolated background workers
+/// (`bg_bound_to`), if background core isolation is active.
+pub(crate) fn background_cpus() -> Option<usize> {
+    bg_bound_to().map(|mask| mask.count_ones() as usize)
+}
+
+/// Binds the calling background worker thread (storage decompression,
+/// `larp-reaper`, XMA audio decoding) to secondary cores / CCD when isolated.
+pub(crate) fn background_thread() {
+    let Some(mask) = bg_bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(current_thread(), mask) == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread placement: failed to bind background thread; running on process mask"
+        );
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -742,6 +828,37 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    #[test]
+    fn background_mask_isolates_hybrid_and_dual_ccd_including_12t_ccds() {
+        use super::background_mask_for;
+        let p_cores = 0x0000_ffffu64; // 0..15 (8P/16T)
+        let e_cores = 0x00ff_0000u64; // 16..23 (8E)
+        assert_eq!(background_mask_for(p_cores | e_cores, p_cores, &[], false), Some(e_cores as usize));
+        assert_eq!(background_mask_for(p_cores | e_cores, p_cores, &[], true), None);
+
+        // Dual-CCD (16T + 16T)
+        let ccd0_16 = 0x0000_ffffu64;
+        let ccd1_16 = 0xffff_0000u64;
+        assert_eq!(background_mask_for(ccd0_16 | ccd1_16, ccd0_16, &[], false), Some(ccd1_16 as usize));
+
+        // Symmetric dual-CCD 12T+12T (e.g. Ryzen 9 5900X): title remains unbound (`wanted == allowed`)
+        // while background workers isolate to secondary CCD (`12..23`).
+        let ccd0_12 = 0x000_0fffu64;
+        let ccd1_12 = 0xfff_000u64;
+        let caches = [(32, ccd0_12), (32, ccd1_12)];
+        assert_eq!(
+            background_mask_for(ccd0_12 | ccd1_12, ccd0_12 | ccd1_12, &caches, false),
+            Some(ccd1_12 as usize)
+        );
+        assert_eq!(
+            background_mask_for(ccd0_12 | ccd1_12, ccd0_12 | ccd1_12, &caches, true),
+            None
+        );
+
+        // Single-CCD CPU -> None
+        assert_eq!(background_mask_for(ccd0_12, ccd0_12, &[(32, ccd0_12)], false), None);
     }
 }
 
