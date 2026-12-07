@@ -1754,6 +1754,12 @@ fn lie_line(frames: f64) {
     }
 }
 
+fn direct_switch(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
+}
+
 /// `LARP_HEAPFEED_PRUNE=1`: drop queued copies that a later copy of the
 /// same send covers whole (last writer wins), which changes no byte of the
 /// fed heap.

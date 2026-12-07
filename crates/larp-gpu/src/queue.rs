@@ -2106,6 +2106,7 @@ mod tests {
             panic!("must be held behind gate2");
         });
         assert_eq!(signal(q, progress, 20), S_OK);
+        flush_async_if_external();
 
         let mut drained: Vec<(PixOp, u64)> = Vec::new();
         {

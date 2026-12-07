@@ -4322,7 +4322,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -8269,6 +8269,10 @@ mod fixed_state_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod heap_picks_tests {
+    use super::*;
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {

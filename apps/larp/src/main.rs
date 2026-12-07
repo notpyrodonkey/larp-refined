@@ -456,7 +456,7 @@ mod view_limit_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod translate_save_cache_tests {
     use super::*;
 
     #[test]
