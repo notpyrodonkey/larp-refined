@@ -2,13 +2,15 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**`larpcity-AMD-refined`** is a focused performance, frame-pacing, and FSR frame-generation fork built on top of **LarpCity `v1.2.4-amd`** (`15c6efc`), tuned for **Windows AMD Radeon (RDNA 2 / 3 / 4)** systems while remaining compatible with existing `v1.2.4-amd` shader and pipeline caches.
+**`larpcity-AMD-refined`** is a focused performance, frame-pacing, and FSR frame-generation fork built on top of **LarpCity `v1.2.4-amd`** (`15c6efc`), tuned for **Windows AMD Radeon (RDNA 2 / 3 / 4)** systems.
 
 **This repository contains no game files, code, or assets.** You must supply your own legally obtained copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
 > **Upstream Foundations:** Built on [LarpCity (`gamingwithhomie/larp`)](https://github.com/gamingwithhomie/larp) `v1.2.4-amd` with finalized AMD FSR frame-generation fixes ported from [`iceboerg00/larp-amd` (`amd-4.6`)](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6).
 >
-> **Zero-Shader-Recompile Guarantee:** `crates/larp-shader/` and replacement shaders are kept bit-identical to `v1.2.4-amd` (`15c6efc`), and all runtime performance/FSR switches are whitelisted in [`manifest.rs`](crates/larp-gpu/src/pipeline/manifest.rs) so your existing `warm-manifest` and pipeline blobs carry over without recompilation.
+> **Shader cache:** `larp-refined-v1.3` changes the shader translator (`#2675`, `#3027`), so the first launch after updating compiles shaders again. Releases up to v1.2 kept the `v1.2.4-amd` shaders unchanged.
+>
+> **Known issue:** FSR frame generation can leave a grey patch on the road and ghost images behind vehicles (upstream [`#3106`](https://github.com/larpcity/larp/issues/3106)). Turning frame generation off avoids it.
 
 ---
 

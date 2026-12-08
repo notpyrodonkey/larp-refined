@@ -6,7 +6,7 @@ This document tracks every patch layered onto **LarpCity `v1.2.4-amd` (`15c6efc`
 
 ## 1. Compatibility & Cache Design Rules
 
-1. **Bit-Identical Shaders:** `crates/larp-shader/` and `shaders/` are kept completely untouched relative to `15c6efc` (`git diff --stat 15c6efc -- crates/larp-shader` is empty). Warm shader caches (`created-shaders.bin`) and compiled pipeline blobs carry straight over from `v1.2.4-amd`.
+1. **Shader changes:** up to `larp-refined-v1.2`, `crates/larp-shader/` and `shaders/` matched `15c6efc`. `v1.3` adds the `#2675` cold-lowering speedup and the opt-in `#3027` AMD kill form (`LARP_KILLS_GO_ON`), so cached translations are rebuilt once.
 2. **Manifest Safety (`RUNTIME_ONLY`):** All newly added runtime switches are listed in `RUNTIME_ONLY` inside [`crates/larp-gpu/src/pipeline/manifest.rs`](../crates/larp-gpu/src/pipeline/manifest.rs) (`21` total keys), ensuring toggling them in `launch.ps1` never invalidates `warm-manifest-v1.bin`:
    - `LARP_ASYNC_PIPELINES`
    - `LARP_OPT_SKIP_UNTOUCHED_LISTS`
