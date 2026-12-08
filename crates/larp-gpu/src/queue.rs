@@ -116,7 +116,12 @@ enum Held {
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static WAITING: std::sync::OnceLock<std::sync::Mutex<std::sync::Arc<Vec<usize>>>> =
+    std::sync::OnceLock::new();
+
+fn waiting_queues() -> &'static std::sync::Mutex<std::sync::Arc<Vec<usize>>> {
+    WAITING.get_or_init(|| std::sync::Mutex::new(std::sync::Arc::new(Vec::new())))
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -211,7 +216,7 @@ fn watch_values() {
         }
         std::thread::sleep(VALUE_WATCH);
         // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
+        let met = waiting_queues().try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
@@ -479,7 +484,11 @@ fn submit_cut_detached(
     let mut queued_any = false;
     if held_empty {
         if let Some((taken, order)) = head {
-            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+            if crate::host::late() {
+                crate::host::sendprep::execute_detached(host, taken, order, crate::queues::for_kind(queue(this).kind));
+            } else {
+                host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+            }
         }
     } else if let Some((taken, order)) = head {
         lock(&queue(this).held).push(Held::Run(taken, order, [0; 2]));
@@ -494,9 +503,9 @@ fn submit_cut_detached(
         queued_any = true;
     }
     if queued_any {
-        let mut waiting = lock(&WAITING);
+        let mut waiting = lock(waiting_queues());
         if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
+            std::sync::Arc::make_mut(&mut *waiting).push(this as usize);
         }
     }
     release_held(false, Releaser::Queue);
@@ -562,8 +571,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -601,9 +611,9 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
+        let mut waiting = lock(waiting_queues());
         if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
+            std::sync::Arc::make_mut(&mut *waiting).push(this as usize);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -635,9 +645,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = std::sync::Arc::clone(&*lock(waiting_queues()));
         let mut moved = false;
-        for q in queues {
+        for q in queues.iter().copied() {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -764,7 +774,10 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(waiting_queues());
+                if waiting.contains(&q) {
+                    std::sync::Arc::make_mut(&mut *waiting).retain(|&w| w != q);
+                }
             }
         }
         if !moved {
@@ -781,7 +794,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if lock(waiting_queues()).is_empty() {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -818,7 +831,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if lock(waiting_queues()).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -841,7 +854,7 @@ fn release_held_at_present(late: bool) {
 /// good (the title's synchronous texture read-back does, in three runs).
 /// Looks without waiting: a lock found held is said.
 pub(crate) fn held_report() -> Vec<String> {
-    let Ok(waiting) = WAITING.try_lock() else {
+    let Ok(waiting) = waiting_queues().try_lock() else {
         return vec!["queues: the list of waiting queues is locked".into()];
     };
     let mut lines = Vec::new();
@@ -988,8 +1001,10 @@ extern "system" fn release(this: This) -> u32 {
         flush_async_if_external();
         let one = releasing(Releaser::Queue);
         held_releasing = true;
-        let mut waiting = lock(&WAITING);
-        waiting.retain(|&q| q != this as usize);
+        let mut waiting = lock(waiting_queues());
+        if waiting.contains(&(this as usize)) {
+            std::sync::Arc::make_mut(&mut *waiting).retain(|&q| q != this as usize);
+        }
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -1010,6 +1025,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls are written down: the lists of ours made from them.
+        let made;
+        let lists = if crate::list::thin_on() {
+            made = crate::list::thin_submitted(lists);
+            &made[..]
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1297,9 +1320,9 @@ fn wait_inner(this: This, fence: This, value: u64) {
         }
         if behind {
             {
-                let mut waiting = lock(&WAITING);
+                let mut waiting = lock(waiting_queues());
                 if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
+                    std::sync::Arc::make_mut(&mut *waiting).push(this as usize);
                 }
             }
             // The fence may have got there meanwhile.
@@ -2151,7 +2174,7 @@ mod tests {
             ]
         );
         assert_eq!(crate::fence::value(progress), 20);
-        assert!(!lock(&WAITING).contains(&(q as usize)));
+        assert!(!lock(waiting_queues()).contains(&(q as usize)));
 
         release_com(q);
         release_com(gate1);
@@ -2230,5 +2253,29 @@ mod tests {
         let release_fn: extern "system" fn(This) -> u32 =
             unsafe { std::mem::transmute(*(*fence_out).table().add(2)) };
         assert_eq!(release_fn(fence_out), 0);
+    }
+
+    #[test]
+    fn waiting_snapshot_cow_keeps_reader_stable() {
+        let mut waiting = std::sync::Arc::new(vec![1usize, 2, 3]);
+        let unchanged = std::sync::Arc::clone(&waiting);
+
+        // A duplicate queue must not trigger an unnecessary copy-on-write.
+        if !waiting.contains(&2) {
+            std::sync::Arc::make_mut(&mut waiting).push(4);
+        }
+        assert!(std::sync::Arc::ptr_eq(&waiting, &unchanged));
+
+        // A real update gives the active reader an immutable old snapshot.
+        if !waiting.contains(&4) {
+            std::sync::Arc::make_mut(&mut waiting).push(4);
+        }
+        let snapshot = std::sync::Arc::clone(&waiting);
+        if !waiting.contains(&5) {
+            std::sync::Arc::make_mut(&mut waiting).push(5);
+        }
+
+        assert_eq!(snapshot.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(waiting.as_slice(), &[1, 2, 3, 4, 5]);
     }
 }
