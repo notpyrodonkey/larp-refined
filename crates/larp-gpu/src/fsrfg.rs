@@ -292,7 +292,6 @@ pub(crate) fn wrap(
     let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else {
         return Err(Some(swap_chain));
     };
-    drop(swap_chain);
     let offered = ffx::versions(ffx::Library::Amd, ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
@@ -303,9 +302,14 @@ pub(crate) fn wrap(
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
-        picked = pick.map_or("the runtime's", |(_, name)| name.as_str()),
+        picked = pick.map_or("none", |(_, name)| name.as_str()),
         "FSR frame generation: AMD's swap chain versions"
     );
+    let Some((id, _)) = pick else {
+        tracing::warn!("FSR frame generation: the requested AMD swap chain provider is unavailable; using the LARP pacer");
+        return Err(Some(swap_chain));
+    };
+    drop(swap_chain);
     // The layer's only reference goes in; the runtime releases it, and on success leaves
     // its own swap chain there with one reference for us.
     let mut raw = four.into_raw();
@@ -315,11 +319,10 @@ pub(crate) fn wrap(
     };
     let mut override_version = OverrideVersion {
         header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
-        id: pick.map_or(0, |(id, _)| *id),
+        id: *id,
     };
-    let chained: *mut Header = if pick.is_some() { &mut override_version.header } else { &mut version.header };
     let mut desc = WrapDx12 {
-        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next: chained },
+        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next: &mut override_version.header },
         swap_chain: &mut raw,
         queue: queue.as_raw(),
     };
@@ -580,10 +583,10 @@ pub(crate) struct Frame<'a> {
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated one's
-    /// texture, in the state of unordered access. Each is left as it was.
+    /// The title's picture, in the same state. Manual generation also
+    /// supplies an output texture in the state of unordered access.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    pub output: Option<&'a ID3D12Resource>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -674,9 +677,13 @@ impl Context {
         // Between the letterbox bars of a cutscene. Read on the picture shown: the colour without the
         // interface has the scene under the last rows of the bars, which the title's last draw covers.
         let rect = crate::fgbars::rect(list, f.picture, f.size);
-        if !onto {
-            crate::fgbars::copy_bars(list, f.picture, f.output, rect, f.size);
-        }
+        let manual_output = if onto {
+            None
+        } else {
+            let output = f.output.ok_or("manual frame generation requires an output texture")?;
+            crate::fgbars::copy_bars(list, f.picture, output, rect, f.size);
+            Some(output)
+        };
         let mut handle = self.handle;
         // Under AMD's swap chain it generates and shows the frame itself:
         // the context goes onto it, with the callback that records the
@@ -740,11 +747,9 @@ impl Context {
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
-        if onto {
-            return Ok(());
-        }
+        let Some(output) = manual_output else { return Ok(()) };
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+        outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),

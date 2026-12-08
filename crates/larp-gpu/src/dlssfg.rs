@@ -2478,7 +2478,9 @@ fn queue_shown(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let use_fsr_proxy = generator == Generator::Fsr && crate::fsrfg::proxy();
+    let output_count = if use_fsr_proxy { 0 } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, output_count, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2589,7 +2591,7 @@ fn queue_shown(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
+                            output: pictures.generated.first(),
                             size,
                             format,
                             render: inputs.render,
@@ -2717,7 +2719,7 @@ fn queue_shown(
     // Under AMD's swap chain (`crate::fsrfg::proxy`) FSR's frame is
     // generated and shown by it, paced by its own thread: the title's own
     // picture is presented at once (by the pacer) and nothing else waits.
-    if generator == Generator::Fsr && crate::fsrfg::proxy() {
+    if use_fsr_proxy {
         p.waiting.push_back((Instant::now(), Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
