@@ -273,6 +273,10 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    pub(crate) fn has_state(&self) -> bool {
+        self._state.is_some()
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
