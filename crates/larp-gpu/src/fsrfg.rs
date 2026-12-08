@@ -353,160 +353,42 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     unsafe { (api.dispatch)(&mut handle, params) }
 }
 
-/// The planes the layer draws over the title's picture (its interface),
-/// for AMD's swap chain's present callback to draw over every picture it
-/// shows: copies of the title's last ones, kept by `crate::dlssfg`.
-#[derive(Clone)]
-pub(crate) struct UiPlanes {
-    pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
-    pub size: [u32; 2],
-    pub format: DXGI_FORMAT,
-}
-
-static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
-
-/// The interface drawn over AMD's swap chain's pictures from now on (none:
-/// the pictures as they are).
-pub(crate) fn set_interface(interface: Option<UiPlanes>) {
-    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
-}
-
-/// `ffxCallbackDescFrameGenerationPresent`.
-#[repr(C)]
-struct PresentParams {
-    header: Header,
-    device: *mut c_void,
-    command_list: *mut c_void,
-    current: Resource,
-    current_ui: Resource,
-    output: Resource,
-    generated: bool,
-    frame: u64,
-}
-
-const _: () = assert!(std::mem::size_of::<PresentParams>() == 192);
-
-/// A D3D12 state for an `FfxApiResourceState`.
-fn d3d12_state(state: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let mut out = D3D12_RESOURCE_STATE_COMMON.0;
-    for (bit, d3d) in [
-        (1 << 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        (1 << 2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        (1 << 3, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        (1 << 4, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        (1 << 5, D3D12_RESOURCE_STATE_COPY_DEST),
-        (1 << 6, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-        (1 << 8, D3D12_RESOURCE_STATE_RENDER_TARGET),
-    ] {
-        if state & bit != 0 {
-            out |= d3d.0;
-        }
+/// Register the already-composited interface for AMD to blend over both frames.
+pub(crate) fn register_ui(texture: Option<&ID3D12Resource>) -> bool {
+    const REGISTER_UI_RESOURCE: u64 = 0x0003_0002;
+    const PREMULTIPLIED_AND_DOUBLE_BUFFERED: u32 = (1 << 0) | (1 << 1);
+    #[repr(C)]
+    struct Register {
+        header: Header,
+        resource: Resource,
+        flags: u32,
     }
-    D3D12_RESOURCE_STATES(out)
-}
-
-/// Render target views of our own for the present callback, which runs on
-/// AMD's swap chain's thread and must not share the host's: a ring.
-struct Views {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
-    start: usize,
-    step: usize,
-    next: AtomicUsize,
-}
-
-const VIEW_RING: usize = 16;
-
-fn views(host: &crate::host::Host) -> Option<&'static Views> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    static VIEWS: OnceLock<Option<Views>> = OnceLock::new();
-    VIEWS
-        .get_or_init(|| {
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: VIEW_RING as u32,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            };
-            // SAFETY: plain object creation on the host device.
-            let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
-            // SAFETY: as above.
-            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
-            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
-            Some(Views { heap, start, step, next: AtomicUsize::new(0) })
-        })
-        .as_ref()
-}
-
-/// Every picture AMD's swap chain shows, real and generated alike (its present callback):
-/// a line every 5 s with how many a second, the one count of the generated pictures there
-/// is under it (the layer presents only the title's own).
-fn count_shown() {
-    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
-    let now = std::time::Instant::now();
-    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, n) = held.get_or_insert((now, 0));
-    *n += 1;
-    let seconds = now.duration_since(*start).as_secs_f64();
-    if seconds >= 5.0 {
-        tracing::info!(
-            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
-            f64::from(*n) / seconds
-        );
-        *held = Some((now, 0));
+    const _: () = assert!(std::mem::size_of::<Register>() == 72);
+    static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if texture.is_none() && !REGISTERED.load(Relaxed) {
+        return true;
     }
-}
-
-/// AMD's swap chain calls this for every picture it shows, real or
-/// generated (`FfxApiPresentCallbackFunc`), to put it into the buffer that
-/// is presented: copied, with the interface drawn over it. Without it the
-/// swap chain copies the picture as it is.
-unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
-    use windows::Win32::Graphics::Direct3D12::*;
-    count_shown();
-    let Some(host) = crate::host::host() else { return ffx::ERROR };
-    // SAFETY: the runtime's description, live through the call.
-    let p = unsafe { &*params };
-    // SAFETY: borrowed pointers the runtime gives for the call.
-    let (Some(list), Some(current), Some(output)) = (unsafe {
-        (
-            ID3D12GraphicsCommandList::from_raw_borrowed(&p.command_list),
-            ID3D12Resource::from_raw_borrowed(&p.current.resource),
-            ID3D12Resource::from_raw_borrowed(&p.output.resource),
-        )
-    }) else {
-        return ffx::ERROR;
+    let mut swap = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+    let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !swap.is_null()) else { return false };
+    let desc = Register {
+        header: Header::new(REGISTER_UI_RESOURCE),
+        resource: texture.map_or(Resource::NONE, |ui| ffx::resource(ui, ffx::STATE_PIXEL_COMPUTE_READ)),
+        flags: if texture.is_some() { PREMULTIPLIED_AND_DOUBLE_BUFFERED } else { 0 },
     };
-    let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let out_size = [p.output.description.width, p.output.description.height];
-    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == out_size);
-    let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
-        if from != to {
-            // SAFETY: an open list the runtime gave and its resources.
-            unsafe { list.ResourceBarrier(&[crate::host::transition(resource, from, to)]) };
-        }
-    };
-    to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
-    // SAFETY: as above.
-    unsafe { list.CopyResource(output, current) };
-    let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
-    if let (Some(interface), Some(views)) = (interface, views(host)) {
-        to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        last = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        let slot = views.next.fetch_add(1, Relaxed) % VIEW_RING;
-        let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
-        // SAFETY: a slot of our own heap and the runtime's live buffer.
-        unsafe { host.device.CreateRenderTargetView(output, None, target) };
-        let _ = &views.heap;
-        for (plane, viewed) in &interface.planes {
-            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
-        }
+    // SAFETY: registration is serialized with Present. The SDK takes a copy
+    // of the image at Present, so it can be reused on the next frame.
+    let result = unsafe { (api.configure)(&mut swap, &desc.header) };
+    if result != OK {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(result, "FSR proxy: could not register separate HUD and overlay"));
+        return false;
     }
-    to(output, last, output_state);
-    to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
-    OK
+    REGISTERED.store(texture.is_some(), Relaxed);
+    if texture.is_some() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::info!("FSR proxy: separate HUD and overlay registered"));
+    }
+    true
 }
 
 /// A frame generation context of the runtime's.
@@ -535,9 +417,6 @@ impl Drop for Context {
         // Under AMD's swap chain: generation off first, and its presents
         // waited for, so it calls this context no more.
         let onto = self.configured_onto.load(Relaxed);
-        if matches!(self.library, ffx::Library::Amd) {
-            set_interface(None);
-        }
         if onto != 0 {
             let off = Configure {
                 header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
@@ -692,9 +571,7 @@ impl Context {
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
-            // Under AMD's swap chain: the interface drawn over every
-            // picture it shows, real or generated.
-            present_callback: if onto { present_callback as *const c_void } else { std::ptr::null() },
+            present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
             generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
             generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },

@@ -92,7 +92,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1402,7 +1402,7 @@ struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     /// Up to 3 sets of overlay plane copies when AMD's proxy swap chain reads
-    /// them asynchronously (`crate::fsrfg::present_callback`), else 1 set.
+    /// them during proxy presentation, else 1 set.
     over: Vec<Vec<(ID3D12Resource, DXGI_FORMAT)>>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
@@ -1508,6 +1508,7 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    proxy_ui: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1538,7 +1539,7 @@ struct Presenting {
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
     /// Ring cursor in `Pictures::over` so `queue_shown` never overwrites an
-    /// overlay plane still read by AMD's swap chain `present_callback`.
+    /// overlay plane still read by the list preparing proxy presentation.
     over_write: usize,
     over_active: usize,
 }
@@ -1578,6 +1579,7 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            proxy_ui: None,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1708,17 +1710,16 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
-        // Under AMD's swap chain the planes over the picture (its interface)
-        // are drawn by its present callback over every picture it shows
-        // (`crate::fsrfg::set_interface`), so they go through no generation.
         let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
         let active_over = pictures.over.get(self.over_active).map(Vec::as_slice).unwrap_or(&[]);
-        if amd_ui {
-            crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
-                planes: active_over.to_vec(),
-                size,
-                format,
-            }));
+        let overlay_shown = crate::overlay::shown();
+        let separate_ui = if amd_ui && (!active_over.is_empty() || overlay_shown) {
+            self.proxy_ui_texture(size, format).filter(|ui| crate::fsrfg::register_ui(Some(ui)))
+        } else {
+            None
+        };
+        if amd_ui && separate_ui.is_none() {
+            crate::fsrfg::register_ui(None);
         }
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -1739,18 +1740,33 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || (!amd_ui && !active_over.is_empty()) {
+                if !whole || (separate_ui.is_none() && !active_over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    if !amd_ui {
+                    if separate_ui.is_none() {
                         for (plane, viewed) in active_over {
                             crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                         }
                     }
                 }
-                if crate::overlay::shown() {
+                if let Some(ui) = separate_ui.as_ref() {
+                    let read = OVER_REST | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    list.ResourceBarrier(&[transition(ui, read, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let target = host.rtv(0, Some(ui), None);
+                    list.ClearRenderTargetView(target, &[0.0; 4], None);
+                    for (plane, viewed) in active_over {
+                        crate::planes::record_to(host, list, target, size, format, plane, *viewed, true);
+                    }
+                    if overlay_shown {
+                        list.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        panel = crate::overlay::record(host, list, ui, format, size[0], size[1]);
+                        list.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+                    } else {
+                        list.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, read)]);
+                    }
+                } else if overlay_shown {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
@@ -1761,7 +1777,34 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
+        if !ran && separate_ui.is_some() {
+            crate::fsrfg::register_ui(None);
+        }
         ran.then(|| self.swap_chain.clone())
+    }
+
+    fn proxy_ui_texture(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some((texture, old_size, old_format)) = self.proxy_ui.as_ref()
+            && (*old_size, *old_format) == (size, format)
+        {
+            return Some(texture.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let ui = texture(&desc, OVER_REST | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?;
+        if let Some((old, _, _)) = self.proxy_ui.replace((ui.clone(), size, format)) {
+            self.retire(Box::new(old));
+        }
+        Some(ui)
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -2363,8 +2406,11 @@ pub(crate) fn present(
     }
     if generated_each() != 0 || PACING.load(Relaxed) {
         let waited = Instant::now();
-        drop(held(&SHOWING));
+        let _showing = held(&SHOWING);
         note_wait(2, waited.elapsed());
+        if crate::fsrfg::proxy() {
+            crate::fsrfg::register_ui(None);
+        }
     }
     false
 }
@@ -2498,7 +2544,7 @@ fn queue_shown(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() && !use_fsr_proxy { hudless } else { None };
     let over_slot = p.over_write % pictures.over.len().max(1);
     p.over_write = (over_slot + 1) % pictures.over.len().max(1);
     // Our bare list is not a title submission, so the title's value waits
